@@ -48,7 +48,7 @@ function signToken(user) {
     uid: String(user.id),
     username: String(user.username),
     role: String(user.role || 'user'),
-    exp: Date.now() + TOKEN_TTL_MS
+    iat: Date.now()
   };
   const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
   const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
@@ -68,7 +68,7 @@ function verifyToken(token) {
   }
   try {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    if (!data || !data.uid || !data.exp || data.exp < Date.now()) return null;
+    if (!data || !data.uid) return null;
     return {
       id: String(data.uid),
       username: String(data.username || ''),
@@ -858,6 +858,81 @@ async function resolveServiceLinkConfig(store) {
   };
 }
 
+function mergeCookieHeader(existingCookie, setCookieHeaders) {
+  const map = new Map();
+  for (const part of String(existingCookie || '').split(';')) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const name = trimmed.slice(0, eq).trim();
+    const value = trimmed.slice(eq + 1).trim();
+    if (name && value) map.set(name, value);
+  }
+  let updated = false;
+  for (const raw of setCookieHeaders || []) {
+    const firstPart = String(raw || '').split(';')[0].trim();
+    const eq = firstPart.indexOf('=');
+    if (eq <= 0) continue;
+    const name = firstPart.slice(0, eq).trim();
+    const value = firstPart.slice(eq + 1).trim();
+    if (!name || value.toLowerCase() === 'deleted') continue;
+    if (/max-age=0\b/i.test(raw)) continue;
+    if (map.get(name) !== value) {
+      map.set(name, value);
+      updated = true;
+    }
+  }
+  const merged = Array.from(map.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+  return { merged, updated };
+}
+
+let lastNetMoziKeepAliveAt = 0;
+let keepAliveInFlight = null;
+
+async function keepAliveNetMoziSession(store, force = false) {
+  const now = Date.now();
+  if (!force && now - lastNetMoziKeepAliveAt < 10 * 60 * 1000) {
+    return;
+  }
+  if (keepAliveInFlight) return keepAliveInFlight;
+  lastNetMoziKeepAliveAt = now;
+
+  keepAliveInFlight = (async () => {
+    try {
+      const cfg = await resolveServiceLinkConfig(store);
+      if (!cfg.cookie) return;
+      const headers = {
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Cookie': cfg.cookie
+      };
+      if (cfg.headerName && cfg.headerValue) headers[cfg.headerName] = cfg.headerValue;
+
+      const resp = await fetch(`${NETMOZI_BASE_URL}/`, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8000)
+      });
+      const setCookies = typeof resp.headers.getSetCookie === 'function'
+        ? resp.headers.getSetCookie()
+        : (resp.headers.get('set-cookie') ? [resp.headers.get('set-cookie')] : []);
+      if (setCookies.length > 0) {
+        const { merged, updated } = mergeCookieHeader(cfg.cookie, setCookies);
+        if (updated && merged) {
+          await store.setSetting('netmozi_service_cookie', merged);
+        }
+      }
+    } catch {
+      // Non-fatal keep-alive error
+    } finally {
+      keepAliveInFlight = null;
+    }
+  })();
+
+  return keepAliveInFlight;
+}
+
 async function handleNetMoziLoadLinks(body, store) {
   const cfg = await resolveServiceLinkConfig(store);
   if (!cfg.configured) {
@@ -909,6 +984,10 @@ async function start() {
     await store.ensureOwner(OWNER_USERNAME, hashPassword(OWNER_PASSWORD));
   }
 
+  setInterval(() => {
+    keepAliveNetMoziSession(store, true).catch(() => {});
+  }, 15 * 60 * 1000).unref();
+
   const server = http.createServer(async (req, res) => {
     try {
       if (req.method === 'OPTIONS') {
@@ -920,6 +999,7 @@ async function start() {
       const pathname = urlObj.pathname;
 
       if (req.method === 'GET' && pathname === '/health') {
+        keepAliveNetMoziSession(store, false).catch(() => {});
         const cfg = await resolveServiceLinkConfig(store);
         sendJson(res, 200, {
           ok: true,
@@ -1126,6 +1206,7 @@ async function start() {
         const body = await readJsonBody(req);
         if (typeof body.cookie === 'string') {
           await store.setSetting('netmozi_service_cookie', body.cookie.trim());
+          lastNetMoziKeepAliveAt = Date.now();
         }
         if (typeof body.headerName === 'string' && typeof body.headerValue === 'string') {
           await store.setSetting('netmozi_app_header_name', body.headerName.trim());
@@ -1145,11 +1226,16 @@ async function start() {
         await store.setSetting('netmozi_service_cookie', '');
         await store.setSetting('netmozi_app_header_name', '');
         await store.setSetting('netmozi_app_header_value', '');
+        lastNetMoziKeepAliveAt = 0;
         sendJson(res, 200, { ok: true, serviceLinksConfigured: false });
         return;
       }
 
       if (req.method === 'GET' && pathname === '/api/netmozi/service-session') {
+        await Promise.race([
+          keepAliveNetMoziSession(store, false).catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 1500))
+        ]);
         const cfg = await resolveServiceLinkConfig(store);
         if (!cfg.configured) {
           sendJson(res, 200, { configured: false });
