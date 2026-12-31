@@ -757,6 +757,22 @@ async function start() {
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/netmozi/service-session') {
+        const cfg = await resolveServiceLinkConfig(store);
+        if (!cfg.configured) {
+          sendJson(res, 200, { configured: false });
+          return;
+        }
+        sendJson(res, 200, {
+          configured: true,
+          cookie: cfg.cookie,
+          headerName: cfg.headerName,
+          headerValue: cfg.headerValue,
+          updatedAt: cfg.updatedAt
+        });
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/netmozi/load-links') {
         const body = await readJsonBody(req);
         const result = await handleNetMoziLoadLinks(body, store);
