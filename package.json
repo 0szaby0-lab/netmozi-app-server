@@ -1,0 +1,12 @@
+{
+  "name": "netmozi-app-server",
+  "version": "1.1.0",
+  "description": "NetMozi App registration, role-based owner auth, watch history, and service link backend using Turso SQLite",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

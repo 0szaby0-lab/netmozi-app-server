@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: netmozi-app-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: OWNER_USERNAME
+        sync: false
+      - key: OWNER_PASSWORD
+        sync: false
+      - key: NETMOZI_SERVICE_COOKIE
+        sync: false
+      - key: NETMOZI_APP_HEADER_NAME
+        value: X-NetMozi-App-Key
+      - key: NETMOZI_APP_HEADER_VALUE
+        sync: false
