@@ -198,6 +198,32 @@ async function createTursoStore() {
     )
   `);
 
+  await exec(`
+    CREATE TABLE IF NOT EXISTS watchlist (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      movie_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      detail_url TEXT NOT NULL,
+      poster_url TEXT NOT NULL DEFAULT '',
+      year TEXT NOT NULL DEFAULT '',
+      rating TEXT NOT NULL DEFAULT '',
+      is_series INTEGER NOT NULL DEFAULT 0,
+      added_at INTEGER NOT NULL,
+      UNIQUE (user_id, movie_id)
+    )
+  `);
+
+  await exec(`
+    CREATE TABLE IF NOT EXISTS tv_login_codes (
+      code TEXT PRIMARY KEY,
+      user_id INTEGER,
+      status TEXT NOT NULL DEFAULT 'pending',
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    )
+  `);
+
   return {
     kind: 'turso',
     async ensureOwner(username, passwordHash) {
@@ -328,7 +354,114 @@ async function createTursoStore() {
     },
     async deleteUser(userId) {
       await exec(`DELETE FROM watch_history WHERE user_id = ?`, [Number(userId)]);
+      await exec(`DELETE FROM watchlist WHERE user_id = ?`, [Number(userId)]);
+      await exec(`DELETE FROM tv_login_codes WHERE user_id = ?`, [Number(userId)]);
       await exec(`DELETE FROM app_users WHERE id = ? AND role <> 'owner'`, [Number(userId)]);
+    },
+    async listWatchlist(userId) {
+      const res = await exec(
+        `SELECT movie_id, title, detail_url, poster_url, year, rating, is_series, added_at
+         FROM watchlist
+         WHERE user_id = ?
+         ORDER BY added_at DESC
+         LIMIT 100`,
+        [Number(userId)]
+      );
+      return res.rows.map((r) => ({
+        movieId: String(r.movie_id),
+        title: String(r.title),
+        detailUrl: String(r.detail_url),
+        posterUrl: String(r.poster_url || ''),
+        year: String(r.year || ''),
+        rating: String(r.rating || ''),
+        isSeries: Boolean(Number(r.is_series || 0)),
+        addedAt: Number(r.added_at || Date.now())
+      }));
+    },
+    async upsertWatchlist(userId, item) {
+      await exec(
+        `INSERT INTO watchlist (user_id, movie_id, title, detail_url, poster_url, year, rating, is_series, added_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (user_id, movie_id) DO UPDATE SET
+           title = excluded.title,
+           detail_url = excluded.detail_url,
+           poster_url = CASE WHEN excluded.poster_url <> '' THEN excluded.poster_url ELSE watchlist.poster_url END,
+           year = CASE WHEN excluded.year <> '' THEN excluded.year ELSE watchlist.year END,
+           rating = CASE WHEN excluded.rating <> '' THEN excluded.rating ELSE watchlist.rating END,
+           is_series = excluded.is_series,
+           added_at = excluded.added_at`,
+        [
+          Number(userId),
+          item.movieId,
+          item.title,
+          item.detailUrl,
+          item.posterUrl || '',
+          item.year || '',
+          item.rating || '',
+          item.isSeries ? 1 : 0,
+          item.addedAt || Date.now()
+        ]
+      );
+      return item;
+    },
+    async deleteWatchlist(userId, movieId) {
+      await exec(`DELETE FROM watchlist WHERE user_id = ? AND movie_id = ?`, [Number(userId), movieId]);
+    },
+    async createTvCode() {
+      const now = Date.now();
+      await exec(`DELETE FROM tv_login_codes WHERE expires_at < ?`, [now]);
+      for (let i = 0; i < 8; i++) {
+        const code = String(crypto.randomInt(100000, 1000000));
+        try {
+          const expiresAt = now + 10 * 60 * 1000;
+          await exec(
+            `INSERT INTO tv_login_codes (code, user_id, status, expires_at, created_at)
+             VALUES (?, NULL, 'pending', ?, ?)`,
+            [code, expiresAt, now]
+          );
+          return { code, expiresAt };
+        } catch {
+          // Collision retry
+        }
+      }
+      throw new Error('Nem sikerült TV-kódot generálni.');
+    },
+    async authorizeTvCode(code, userId) {
+      const now = Date.now();
+      const res = await exec(
+        `SELECT code, expires_at FROM tv_login_codes WHERE code = ? LIMIT 1`,
+        [code]
+      );
+      if (res.rows.length === 0) return { ok: false, reason: 'not_found' };
+      if (Number(res.rows[0].expires_at || 0) < now) {
+        await exec(`DELETE FROM tv_login_codes WHERE code = ?`, [code]);
+        return { ok: false, reason: 'expired' };
+      }
+      await exec(
+        `UPDATE tv_login_codes SET user_id = ?, status = 'authorized' WHERE code = ?`,
+        [Number(userId), code]
+      );
+      return { ok: true };
+    },
+    async pollTvCode(code) {
+      const now = Date.now();
+      const res = await exec(
+        `SELECT code, user_id, status, expires_at FROM tv_login_codes WHERE code = ? LIMIT 1`,
+        [code]
+      );
+      if (res.rows.length === 0) return { status: 'expired' };
+      const row = res.rows[0];
+      const expiresAt = Number(row.expires_at || 0);
+      if (expiresAt < now) {
+        await exec(`DELETE FROM tv_login_codes WHERE code = ?`, [code]);
+        return { status: 'expired' };
+      }
+      if (String(row.status) === 'authorized' && row.user_id != null) {
+        const uid = String(row.user_id);
+        await exec(`DELETE FROM tv_login_codes WHERE code = ?`, [code]);
+        return { status: 'authorized', userId: uid };
+      }
+      return { status: 'pending', expiresAt };
     },
     async listHistory(userId) {
       const res = await exec(
@@ -571,7 +704,69 @@ function createFileStore() {
       if (!target || target.role === 'owner') return;
       state.users = state.users.filter((u) => u.id !== String(userId));
       delete state.history[String(userId)];
+      if (state.watchlist) delete state.watchlist[String(userId)];
       persist();
+    },
+    async listWatchlist(userId) {
+      const list = Array.isArray(state.watchlist?.[userId]) ? state.watchlist[userId] : [];
+      return [...list].sort((a, b) => b.addedAt - a.addedAt).slice(0, 100);
+    },
+    async upsertWatchlist(userId, item) {
+      if (!state.watchlist) state.watchlist = {};
+      const list = Array.isArray(state.watchlist[userId]) ? state.watchlist[userId] : [];
+      const filtered = list.filter((x) => x.movieId !== item.movieId);
+      const next = [item, ...filtered].slice(0, 100);
+      state.watchlist[userId] = next;
+      persist();
+      return item;
+    },
+    async deleteWatchlist(userId, movieId) {
+      if (!state.watchlist) return;
+      const list = Array.isArray(state.watchlist[userId]) ? state.watchlist[userId] : [];
+      state.watchlist[userId] = list.filter((x) => x.movieId !== movieId);
+      persist();
+    },
+    async createTvCode() {
+      if (!state.tvCodes) state.tvCodes = {};
+      const now = Date.now();
+      for (const [k, v] of Object.entries(state.tvCodes)) {
+        if (v.expiresAt < now) delete state.tvCodes[k];
+      }
+      const code = String(crypto.randomInt(100000, 1000000));
+      const expiresAt = now + 10 * 60 * 1000;
+      state.tvCodes[code] = { userId: null, status: 'pending', expiresAt };
+      persist();
+      return { code, expiresAt };
+    },
+    async authorizeTvCode(code, userId) {
+      const rec = state.tvCodes?.[code];
+      if (!rec) return { ok: false, reason: 'not_found' };
+      if (rec.expiresAt < Date.now()) {
+        delete state.tvCodes[code];
+        persist();
+        return { ok: false, reason: 'expired' };
+      }
+      rec.userId = String(userId);
+      rec.status = 'authorized';
+      persist();
+      return { ok: true };
+    },
+    async pollTvCode(code) {
+      const rec = state.tvCodes?.[code];
+      if (!rec || rec.expiresAt < Date.now()) {
+        if (rec) {
+          delete state.tvCodes[code];
+          persist();
+        }
+        return { status: 'expired' };
+      }
+      if (rec.status === 'authorized' && rec.userId) {
+        const uid = String(rec.userId);
+        delete state.tvCodes[code];
+        persist();
+        return { status: 'authorized', userId: uid };
+      }
+      return { status: 'pending', expiresAt: rec.expiresAt };
     },
     async listHistory(userId) {
       const list = Array.isArray(state.history[userId]) ? state.history[userId] : [];
@@ -1069,6 +1264,116 @@ async function start() {
         sendJson(res, 200, {
           user: { id: dbUser.id, username: dbUser.username, role: dbUser.role || 'user' }
         });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/tv-code') {
+        const created = await store.createTvCode();
+        sendJson(res, 201, created);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/tv-code/authorize') {
+        const user = await getValidUser(req, store);
+        if (!user) {
+          sendJson(res, 401, { error: 'Bejelentkezés szükséges a telefonon.' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const code = String(body.code || '').replace(/\D+/g, '').trim();
+        if (code.length !== 6) {
+          sendJson(res, 400, { error: 'Add meg a TV-n látható 6 jegyű kódot!' });
+          return;
+        }
+        const resAuth = await store.authorizeTvCode(code, user.id);
+        if (!resAuth.ok) {
+          sendJson(res, 404, {
+            error: resAuth.reason === 'expired'
+              ? 'Ez a TV-kód lejárt, kérj újat a TV-n.'
+              : 'Hibás vagy lejárt 6 jegyű TV-kód.'
+          });
+          return;
+        }
+        sendJson(res, 200, { ok: true, message: 'A TV sikeresen beléptetve!' });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/auth/tv-code/')) {
+        const code = pathname.slice('/api/auth/tv-code/'.length).replace(/\D+/g, '').trim();
+        if (code.length !== 6) {
+          sendJson(res, 400, { status: 'invalid', error: 'Érvénytelen kód.' });
+          return;
+        }
+        const polled = await store.pollTvCode(code);
+        if (polled.status === 'expired') {
+          sendJson(res, 404, { status: 'expired', error: 'A TV-kód lejárt.' });
+          return;
+        }
+        if (polled.status === 'authorized' && polled.userId) {
+          const dbUser = await store.findUserById(polled.userId);
+          if (!dbUser) {
+            sendJson(res, 404, { status: 'expired', error: 'A fiók nem található.' });
+            return;
+          }
+          const user = { id: dbUser.id, username: dbUser.username, role: dbUser.role || 'user' };
+          await trackUserActivity(req, store, user.id, dbUser.lastIp || '', dbUser.location || '', false);
+          sendJson(res, 200, { status: 'authorized', token: signToken(user), user });
+          return;
+        }
+        sendJson(res, 200, { status: 'pending', expiresAt: polled.expiresAt });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/watchlist') {
+        const user = await getValidUser(req, store);
+        if (!user) {
+          sendJson(res, 401, { error: 'Bejelentkezés szükséges.' });
+          return;
+        }
+        const items = await store.listWatchlist(user.id);
+        sendJson(res, 200, { items });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/watchlist') {
+        const user = await getValidUser(req, store);
+        if (!user) {
+          sendJson(res, 401, { error: 'Bejelentkezés szükséges.' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const movieId = String(body.movieId || '').trim();
+        const title = String(body.title || '').trim();
+        const detailUrl = String(body.detailUrl || '').trim();
+        if (!movieId || !title || !detailUrl) {
+          sendJson(res, 400, { error: 'Hiányzó film adatok.' });
+          return;
+        }
+        const item = await store.upsertWatchlist(user.id, {
+          movieId,
+          title,
+          detailUrl,
+          posterUrl: String(body.posterUrl || ''),
+          year: String(body.year || ''),
+          rating: String(body.rating || ''),
+          isSeries: Boolean(body.isSeries),
+          addedAt: Number(body.addedAt || Date.now())
+        });
+        sendJson(res, 200, { ok: true, item });
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith('/api/watchlist/')) {
+        const user = await getValidUser(req, store);
+        if (!user) {
+          sendJson(res, 401, { error: 'Bejelentkezés szükséges.' });
+          return;
+        }
+        const movieId = decodeURIComponent(pathname.slice('/api/watchlist/'.length)).trim();
+        if (movieId) {
+          await store.deleteWatchlist(user.id, movieId);
+        }
+        sendJson(res, 200, { ok: true });
         return;
       }
 
