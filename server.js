@@ -142,14 +142,32 @@ async function createTursoStore() {
       username_lower TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'user',
+      last_ip TEXT NOT NULL DEFAULT '',
+      country TEXT NOT NULL DEFAULT '',
+      country_code TEXT NOT NULL DEFAULT '',
+      region TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT '',
+      location_label TEXT NOT NULL DEFAULT '',
+      last_seen_at INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     )
   `);
 
-  try {
-    await exec(`ALTER TABLE app_users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`);
-  } catch {
-    // Column already exists
+  for (const alterSql of [
+    `ALTER TABLE app_users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`,
+    `ALTER TABLE app_users ADD COLUMN last_ip TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE app_users ADD COLUMN country TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE app_users ADD COLUMN country_code TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE app_users ADD COLUMN region TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE app_users ADD COLUMN city TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE app_users ADD COLUMN location_label TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE app_users ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0`
+  ]) {
+    try {
+      await exec(alterSql);
+    } catch {
+      // Column already exists
+    }
   }
 
   await exec(`
@@ -195,10 +213,11 @@ async function createTursoStore() {
         );
         return { id: String(existing.rows[0].id), username, role: 'owner' };
       }
+      const now = Date.now();
       const inserted = await exec(
-        `INSERT INTO app_users (username, username_lower, password_hash, role, created_at)
-         VALUES (?, ?, ?, 'owner', ?)`,
-        [username, lower, passwordHash, Date.now()]
+        `INSERT INTO app_users (username, username_lower, password_hash, role, last_seen_at, created_at)
+         VALUES (?, ?, ?, 'owner', ?, ?)`,
+        [username, lower, passwordHash, now, now]
       );
       return { id: inserted.lastInsertRowid || '1', username, role: 'owner' };
     },
@@ -209,16 +228,17 @@ async function createTursoStore() {
         [lower]
       );
       if (existing.rows.length > 0) return null;
+      const now = Date.now();
       const res = await exec(
-        `INSERT INTO app_users (username, username_lower, password_hash, role, created_at)
-         VALUES (?, ?, ?, 'user', ?)`,
-        [username, lower, passwordHash, Date.now()]
+        `INSERT INTO app_users (username, username_lower, password_hash, role, last_seen_at, created_at)
+         VALUES (?, ?, ?, 'user', ?, ?)`,
+        [username, lower, passwordHash, now, now]
       );
       return { id: String(res.lastInsertRowid), username, role: 'user' };
     },
     async findUserByUsername(username) {
       const res = await exec(
-        `SELECT id, username, password_hash, role FROM app_users WHERE username_lower = ? LIMIT 1`,
+        `SELECT id, username, password_hash, role, last_ip, location_label FROM app_users WHERE username_lower = ? LIMIT 1`,
         [username.toLowerCase()]
       );
       if (res.rows.length === 0) return null;
@@ -227,12 +247,14 @@ async function createTursoStore() {
         id: String(r.id),
         username: String(r.username),
         passwordHash: String(r.password_hash),
-        role: String(r.role || 'user')
+        role: String(r.role || 'user'),
+        lastIp: String(r.last_ip || ''),
+        location: String(r.location_label || '')
       };
     },
     async findUserById(id) {
       const res = await exec(
-        `SELECT id, username, role FROM app_users WHERE id = ? LIMIT 1`,
+        `SELECT id, username, role, last_ip, location_label FROM app_users WHERE id = ? LIMIT 1`,
         [Number(id)]
       );
       if (res.rows.length === 0) return null;
@@ -240,12 +262,73 @@ async function createTursoStore() {
       return {
         id: String(r.id),
         username: String(r.username),
-        role: String(r.role || 'user')
+        role: String(r.role || 'user'),
+        lastIp: String(r.last_ip || ''),
+        location: String(r.location_label || '')
       };
     },
     async countUsers() {
       const res = await exec(`SELECT COUNT(*) AS cnt FROM app_users`);
       return Number(res.rows[0]?.cnt || 0);
+    },
+    async updateUserSeen(userId, ip, timestamp) {
+      if (ip) {
+        await exec(
+          `UPDATE app_users SET last_ip = ?, last_seen_at = ? WHERE id = ?`,
+          [ip, timestamp, Number(userId)]
+        );
+      } else {
+        await exec(
+          `UPDATE app_users SET last_seen_at = ? WHERE id = ?`,
+          [timestamp, Number(userId)]
+        );
+      }
+    },
+    async updateUserLocation(userId, ip, geo) {
+      await exec(
+        `UPDATE app_users
+         SET last_ip = CASE WHEN ? <> '' THEN ? ELSE last_ip END,
+             country = ?,
+             country_code = ?,
+             region = ?,
+             city = ?,
+             location_label = ?
+         WHERE id = ?`,
+        [
+          ip || '',
+          ip || '',
+          geo.country || '',
+          geo.countryCode || '',
+          geo.region || '',
+          geo.city || '',
+          geo.location || '',
+          Number(userId)
+        ]
+      );
+    },
+    async listUsers() {
+      const res = await exec(
+        `SELECT id, username, role, last_ip, country, country_code, region, city, location_label, last_seen_at, created_at
+         FROM app_users
+         ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END ASC, last_seen_at DESC, created_at DESC`
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        username: String(r.username),
+        role: String(r.role || 'user'),
+        ip: String(r.last_ip || ''),
+        country: String(r.country || ''),
+        countryCode: String(r.country_code || ''),
+        region: String(r.region || ''),
+        city: String(r.city || ''),
+        location: String(r.location_label || ''),
+        lastSeenAt: Number(r.last_seen_at || 0),
+        createdAt: Number(r.created_at || 0)
+      }));
+    },
+    async deleteUser(userId) {
+      await exec(`DELETE FROM watch_history WHERE user_id = ?`, [Number(userId)]);
+      await exec(`DELETE FROM app_users WHERE id = ? AND role <> 'owner'`, [Number(userId)]);
     },
     async listHistory(userId) {
       const res = await exec(
@@ -372,6 +455,7 @@ function createFileStore() {
         persist();
         return { id: state.users[idx].id, username, role: 'owner' };
       }
+      const now = Date.now();
       const id = String(state.nextUserId++);
       state.users.push({
         id,
@@ -379,7 +463,14 @@ function createFileStore() {
         usernameLower: lower,
         passwordHash,
         role: 'owner',
-        createdAt: Date.now()
+        lastIp: '',
+        country: '',
+        countryCode: '',
+        region: '',
+        city: '',
+        location: '',
+        lastSeenAt: now,
+        createdAt: now
       });
       persist();
       return { id, username, role: 'owner' };
@@ -387,6 +478,7 @@ function createFileStore() {
     async createUser(username, passwordHash) {
       const lower = username.toLowerCase();
       if (state.users.some((u) => u.usernameLower === lower)) return null;
+      const now = Date.now();
       const id = String(state.nextUserId++);
       state.users.push({
         id,
@@ -394,7 +486,14 @@ function createFileStore() {
         usernameLower: lower,
         passwordHash,
         role: 'user',
-        createdAt: Date.now()
+        lastIp: '',
+        country: '',
+        countryCode: '',
+        region: '',
+        city: '',
+        location: '',
+        lastSeenAt: now,
+        createdAt: now
       });
       persist();
       return { id, username, role: 'user' };
@@ -402,14 +501,77 @@ function createFileStore() {
     async findUserByUsername(username) {
       const lower = username.toLowerCase();
       const u = state.users.find((x) => x.usernameLower === lower);
-      return u ? { id: u.id, username: u.username, passwordHash: u.passwordHash, role: u.role || 'user' } : null;
+      return u
+        ? {
+            id: u.id,
+            username: u.username,
+            passwordHash: u.passwordHash,
+            role: u.role || 'user',
+            lastIp: u.lastIp || '',
+            location: u.location || ''
+          }
+        : null;
     },
     async findUserById(id) {
       const u = state.users.find((x) => x.id === String(id));
-      return u ? { id: u.id, username: u.username, role: u.role || 'user' } : null;
+      return u
+        ? {
+            id: u.id,
+            username: u.username,
+            role: u.role || 'user',
+            lastIp: u.lastIp || '',
+            location: u.location || ''
+          }
+        : null;
     },
     async countUsers() {
       return state.users.length;
+    },
+    async updateUserSeen(userId, ip, timestamp) {
+      const u = state.users.find((x) => x.id === String(userId));
+      if (!u) return;
+      if (ip) u.lastIp = ip;
+      u.lastSeenAt = timestamp;
+      persist();
+    },
+    async updateUserLocation(userId, ip, geo) {
+      const u = state.users.find((x) => x.id === String(userId));
+      if (!u) return;
+      if (ip) u.lastIp = ip;
+      u.country = geo.country || '';
+      u.countryCode = geo.countryCode || '';
+      u.region = geo.region || '';
+      u.city = geo.city || '';
+      u.location = geo.location || '';
+      persist();
+    },
+    async listUsers() {
+      return [...state.users]
+        .sort((a, b) => {
+          const roleDiff = (a.role === 'owner' ? 0 : 1) - (b.role === 'owner' ? 0 : 1);
+          if (roleDiff !== 0) return roleDiff;
+          return (b.lastSeenAt || b.createdAt || 0) - (a.lastSeenAt || a.createdAt || 0);
+        })
+        .map((u) => ({
+          id: String(u.id),
+          username: String(u.username),
+          role: String(u.role || 'user'),
+          ip: String(u.lastIp || ''),
+          country: String(u.country || ''),
+          countryCode: String(u.countryCode || ''),
+          region: String(u.region || ''),
+          city: String(u.city || ''),
+          location: String(u.location || ''),
+          lastSeenAt: Number(u.lastSeenAt || 0),
+          createdAt: Number(u.createdAt || 0)
+        }));
+    },
+    async deleteUser(userId) {
+      const target = state.users.find((u) => u.id === String(userId));
+      if (!target || target.role === 'owner') return;
+      state.users = state.users.filter((u) => u.id !== String(userId));
+      delete state.history[String(userId)];
+      persist();
     },
     async listHistory(userId) {
       const list = Array.isArray(state.history[userId]) ? state.history[userId] : [];
@@ -489,10 +651,186 @@ function readJsonBody(req) {
   });
 }
 
+const geoCache = new Map();
+
+function normalizeIp(raw) {
+  let ip = String(raw || '').trim();
+  if (!ip) return '';
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  if (ip === '::1' || ip === '127.0.0.1') return '';
+  return ip;
+}
+
+function isPublicIp(ip) {
+  if (!ip) return false;
+  if (
+    ip.startsWith('10.') ||
+    ip.startsWith('127.') ||
+    ip.startsWith('192.168.') ||
+    ip.startsWith('169.254.') ||
+    ip.startsWith('fc') ||
+    ip.startsWith('fd') ||
+    ip.startsWith('fe80:')
+  ) {
+    return false;
+  }
+  const m172 = ip.match(/^172\.(\d+)\./);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return false;
+  }
+  return true;
+}
+
+function extractClientIp(req) {
+  const candidates = [];
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (cfIp) candidates.push(cfIp);
+  const xff = req.headers['x-forwarded-for'];
+  if (xff) {
+    for (const part of String(xff).split(',')) {
+      candidates.push(part.trim());
+    }
+  }
+  const xReal = req.headers['x-real-ip'];
+  if (xReal) candidates.push(xReal);
+  candidates.push(req.socket?.remoteAddress || '');
+
+  for (const c of candidates) {
+    const ip = normalizeIp(c);
+    if (isPublicIp(ip)) return ip;
+  }
+  for (const c of candidates) {
+    const ip = normalizeIp(c);
+    if (ip) return ip;
+  }
+  return '';
+}
+
+function formatLocationLabel({ city, region, country, countryCode }) {
+  const parts = [];
+  if (city) parts.push(city);
+  if (region && region.toLowerCase() !== city.toLowerCase()) parts.push(region);
+  if (country) {
+    parts.push(countryCode ? `${country} (${countryCode})` : country);
+  } else if (countryCode) {
+    parts.push(countryCode);
+  }
+  return parts.join(', ');
+}
+
+async function lookupGeo(ip, headerCountryCode = '') {
+  if (!isPublicIp(ip)) {
+    const cc = String(headerCountryCode || '').trim().toUpperCase();
+    return cc ? { country: '', countryCode: cc, region: '', city: '', location: cc } : null;
+  }
+  const cached = geoCache.get(ip);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+
+  let geo = null;
+  try {
+    const resp = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, {
+      signal: AbortSignal.timeout(1800)
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && data.success !== false && (data.country || data.city || data.country_code)) {
+        const country = String(data.country || '').trim();
+        const countryCode = String(data.country_code || '').trim().toUpperCase();
+        const region = String(data.region || '').trim();
+        const city = String(data.city || '').trim();
+        geo = {
+          country,
+          countryCode,
+          region,
+          city,
+          location: formatLocationLabel({ city, region, country, countryCode })
+        };
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  if (!geo) {
+    try {
+      const resp = await fetch(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, {
+        signal: AbortSignal.timeout(1800),
+        headers: { 'User-Agent': 'NetMoziAppServer/1.0' }
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && !data.error && (data.country_name || data.city || data.country_code)) {
+          const country = String(data.country_name || '').trim();
+          const countryCode = String(data.country_code || '').trim().toUpperCase();
+          const region = String(data.region || '').trim();
+          const city = String(data.city || '').trim();
+          geo = {
+            country,
+            countryCode,
+            region,
+            city,
+            location: formatLocationLabel({ city, region, country, countryCode })
+          };
+        }
+      }
+    } catch {
+      // Ignore lookup failures
+    }
+  }
+
+  if (!geo && headerCountryCode) {
+    const cc = String(headerCountryCode || '').trim().toUpperCase();
+    if (cc && cc !== 'XX' && cc !== 'T1') {
+      geo = { country: '', countryCode: cc, region: '', city: '', location: cc };
+    }
+  }
+
+  if (geo && geo.location) {
+    if (geoCache.size > 500) geoCache.clear();
+    geoCache.set(ip, { value: geo, expiresAt: Date.now() + 24 * 60 * 60 * 1000 });
+  }
+  return geo;
+}
+
+async function trackUserActivity(req, store, userId, previousIp = '', previousLocation = '', waitForGeo = false) {
+  const ip = extractClientIp(req);
+  const now = Date.now();
+  await store.updateUserSeen(userId, ip, now).catch(() => {});
+
+  const needsGeo = isPublicIp(ip) && (ip !== previousIp || !previousLocation);
+  if (!needsGeo) return;
+
+  const headerCc = req.headers['cf-ipcountry'] || '';
+  const work = async () => {
+    const geo = await lookupGeo(ip, headerCc);
+    if (geo && geo.location) {
+      await store.updateUserLocation(userId, ip, geo);
+    }
+  };
+
+  if (waitForGeo) {
+    await Promise.race([
+      work().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 1400))
+    ]);
+  } else {
+    work().catch(() => {});
+  }
+}
+
 function getBearerUser(req) {
   const auth = req.headers.authorization || '';
   if (!auth.startsWith('Bearer ')) return null;
   return verifyToken(auth.slice(7).trim());
+}
+
+async function getValidUser(req, store) {
+  const tokenUser = getBearerUser(req);
+  if (!tokenUser) return null;
+  return await store.findUserById(tokenUser.id);
 }
 
 async function requireOwner(req, store) {
@@ -615,6 +953,7 @@ async function start() {
           sendJson(res, 409, { error: 'Ez a felhasználónév már foglalt.' });
           return;
         }
+        await trackUserActivity(req, store, user.id, '', '', true);
         sendJson(res, 201, { token: signToken(user), user });
         return;
       }
@@ -630,6 +969,7 @@ async function start() {
           return;
         }
         const user = { id: found.id, username: found.username, role: found.role || 'user' };
+        await trackUserActivity(req, store, found.id, found.lastIp || '', found.location || '', true);
         sendJson(res, 200, { token: signToken(user), user });
         return;
       }
@@ -645,12 +985,15 @@ async function start() {
           sendJson(res, 401, { error: 'A fiók nem található.' });
           return;
         }
-        sendJson(res, 200, { user: dbUser });
+        trackUserActivity(req, store, dbUser.id, dbUser.lastIp || '', dbUser.location || '', false).catch(() => {});
+        sendJson(res, 200, {
+          user: { id: dbUser.id, username: dbUser.username, role: dbUser.role || 'user' }
+        });
         return;
       }
 
       if (req.method === 'GET' && pathname === '/api/history') {
-        const user = getBearerUser(req);
+        const user = await getValidUser(req, store);
         if (!user) {
           sendJson(res, 401, { error: 'Bejelentkezés szükséges.' });
           return;
@@ -661,11 +1004,12 @@ async function start() {
       }
 
       if (req.method === 'POST' && pathname === '/api/history') {
-        const user = getBearerUser(req);
+        const user = await getValidUser(req, store);
         if (!user) {
           sendJson(res, 401, { error: 'Bejelentkezés szükséges.' });
           return;
         }
+        trackUserActivity(req, store, user.id, user.lastIp || '', user.location || '', false).catch(() => {});
         const body = await readJsonBody(req);
         const movieId = String(body.movieId || '').trim();
         const title = String(body.title || '').trim();
@@ -693,7 +1037,7 @@ async function start() {
       }
 
       if (req.method === 'DELETE' && pathname.startsWith('/api/history/')) {
-        const user = getBearerUser(req);
+        const user = await getValidUser(req, store);
         if (!user) {
           sendJson(res, 401, { error: 'Bejelentkezés szükséges.' });
           return;
@@ -722,6 +1066,54 @@ async function start() {
           headerConfigured: Boolean(cfg.headerName && cfg.headerValue),
           updatedAt: cfg.updatedAt
         });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/owner/users') {
+        const owner = await requireOwner(req, store);
+        if (!owner) {
+          sendJson(res, 403, { error: 'Csak az owner fiók férhet hozzá.' });
+          return;
+        }
+        let users = await store.listUsers();
+        const pendingGeo = users.filter((u) => !u.location && isPublicIp(u.ip)).slice(0, 5);
+        if (pendingGeo.length > 0) {
+          await Promise.all(
+            pendingGeo.map(async (u) => {
+              const geo = await lookupGeo(u.ip).catch(() => null);
+              if (geo && geo.location) {
+                await store.updateUserLocation(u.id, u.ip, geo).catch(() => {});
+              }
+            })
+          );
+          users = await store.listUsers();
+        }
+        sendJson(res, 200, { users });
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith('/api/owner/users/')) {
+        const owner = await requireOwner(req, store);
+        if (!owner) {
+          sendJson(res, 403, { error: 'Csak az owner fiók törölhet felhasználót.' });
+          return;
+        }
+        const targetId = decodeURIComponent(pathname.slice('/api/owner/users/'.length)).trim();
+        if (!targetId) {
+          sendJson(res, 400, { error: 'Hiányzó felhasználó azonosító.' });
+          return;
+        }
+        const targetUser = await store.findUserById(targetId);
+        if (!targetUser) {
+          sendJson(res, 404, { error: 'A felhasználó nem található.' });
+          return;
+        }
+        if (targetUser.role === 'owner' || targetUser.id === owner.id) {
+          sendJson(res, 400, { error: 'Az owner fiók nem törölhető.' });
+          return;
+        }
+        await store.deleteUser(targetId);
+        sendJson(res, 200, { ok: true, deletedUserId: targetId });
         return;
       }
 
