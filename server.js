@@ -43,11 +43,12 @@ function verifyPassword(password, stored) {
   return crypto.timingSafeEqual(expectedBuf, actualBuf);
 }
 
-function signToken(user) {
+function signToken(user, sessionId = '') {
   const payloadObj = {
     uid: String(user.id),
     username: String(user.username),
     role: String(user.role || 'user'),
+    sid: String(sessionId || ''),
     iat: Date.now()
   };
   const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
@@ -72,7 +73,8 @@ function verifyToken(token) {
     return {
       id: String(data.uid),
       username: String(data.username || ''),
-      role: String(data.role || 'user')
+      role: String(data.role || 'user'),
+      sid: String(data.sid || '')
     };
   } catch {
     return null;
@@ -219,8 +221,35 @@ async function createTursoStore() {
       code TEXT PRIMARY KEY,
       user_id INTEGER,
       status TEXT NOT NULL DEFAULT 'pending',
+      device_name TEXT NOT NULL DEFAULT '',
+      is_tv INTEGER NOT NULL DEFAULT 1,
       expires_at INTEGER NOT NULL,
       created_at INTEGER NOT NULL
+    )
+  `);
+
+  for (const alterSql of [
+    `ALTER TABLE tv_login_codes ADD COLUMN device_name TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE tv_login_codes ADD COLUMN is_tv INTEGER NOT NULL DEFAULT 1`
+  ]) {
+    try {
+      await exec(alterSql);
+    } catch {
+      // Column already exists
+    }
+  }
+
+  await exec(`
+    CREATE TABLE IF NOT EXISTS device_sessions (
+      session_id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      device_name TEXT NOT NULL DEFAULT '',
+      is_tv INTEGER NOT NULL DEFAULT 0,
+      ip TEXT NOT NULL DEFAULT '',
+      location TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      revoked INTEGER NOT NULL DEFAULT 0
     )
   `);
 
@@ -356,6 +385,7 @@ async function createTursoStore() {
       await exec(`DELETE FROM watch_history WHERE user_id = ?`, [Number(userId)]);
       await exec(`DELETE FROM watchlist WHERE user_id = ?`, [Number(userId)]);
       await exec(`DELETE FROM tv_login_codes WHERE user_id = ?`, [Number(userId)]);
+      await exec(`DELETE FROM device_sessions WHERE user_id = ?`, [Number(userId)]);
       await exec(`DELETE FROM app_users WHERE id = ? AND role <> 'owner'`, [Number(userId)]);
     },
     async listWatchlist(userId) {
@@ -407,7 +437,7 @@ async function createTursoStore() {
     async deleteWatchlist(userId, movieId) {
       await exec(`DELETE FROM watchlist WHERE user_id = ? AND movie_id = ?`, [Number(userId), movieId]);
     },
-    async createTvCode() {
+    async createTvCode(deviceName = 'Android TV', isTv = true) {
       const now = Date.now();
       await exec(`DELETE FROM tv_login_codes WHERE expires_at < ?`, [now]);
       for (let i = 0; i < 8; i++) {
@@ -415,9 +445,9 @@ async function createTursoStore() {
         try {
           const expiresAt = now + 10 * 60 * 1000;
           await exec(
-            `INSERT INTO tv_login_codes (code, user_id, status, expires_at, created_at)
-             VALUES (?, NULL, 'pending', ?, ?)`,
-            [code, expiresAt, now]
+            `INSERT INTO tv_login_codes (code, user_id, status, device_name, is_tv, expires_at, created_at)
+             VALUES (?, NULL, 'pending', ?, ?, ?, ?)`,
+            [code, String(deviceName || 'Android TV'), isTv ? 1 : 0, expiresAt, now]
           );
           return { code, expiresAt };
         } catch {
@@ -446,7 +476,7 @@ async function createTursoStore() {
     async pollTvCode(code) {
       const now = Date.now();
       const res = await exec(
-        `SELECT code, user_id, status, expires_at FROM tv_login_codes WHERE code = ? LIMIT 1`,
+        `SELECT code, user_id, status, device_name, is_tv, expires_at FROM tv_login_codes WHERE code = ? LIMIT 1`,
         [code]
       );
       if (res.rows.length === 0) return { status: 'expired' };
@@ -458,8 +488,10 @@ async function createTursoStore() {
       }
       if (String(row.status) === 'authorized' && row.user_id != null) {
         const uid = String(row.user_id);
+        const deviceName = String(row.device_name || 'Android TV');
+        const isTv = Boolean(Number(row.is_tv ?? 1));
         await exec(`DELETE FROM tv_login_codes WHERE code = ?`, [code]);
-        return { status: 'authorized', userId: uid };
+        return { status: 'authorized', userId: uid, deviceName, isTv };
       }
       return { status: 'pending', expiresAt };
     },
@@ -516,6 +548,96 @@ async function createTursoStore() {
         `DELETE FROM watch_history WHERE user_id = ? AND movie_id = ?`,
         [Number(userId), movieId]
       );
+    },
+    async clearHistory(userId) {
+      await exec(`DELETE FROM watch_history WHERE user_id = ?`, [Number(userId)]);
+    },
+    async createDeviceSession(userId, deviceName, isTv, ip = '', location = '') {
+      const sid = crypto.randomBytes(12).toString('hex');
+      const now = Date.now();
+      await exec(
+        `INSERT INTO device_sessions (session_id, user_id, device_name, is_tv, ip, location, created_at, last_seen_at, revoked)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+        [sid, Number(userId), String(deviceName || (isTv ? 'Android TV' : 'Mobil')), isTv ? 1 : 0, String(ip || ''), String(location || ''), now, now]
+      );
+      return sid;
+    },
+    async isDeviceSessionActive(sessionId) {
+      if (!sessionId) return true;
+      const res = await exec(
+        `SELECT revoked FROM device_sessions WHERE session_id = ? LIMIT 1`,
+        [String(sessionId)]
+      );
+      if (res.rows.length === 0) return false;
+      return Number(res.rows[0].revoked || 0) === 0;
+    },
+    async touchDeviceSession(sessionId, ip = '') {
+      if (!sessionId) return;
+      const now = Date.now();
+      if (ip) {
+        await exec(
+          `UPDATE device_sessions SET last_seen_at = ?, ip = ? WHERE session_id = ? AND revoked = 0`,
+          [now, String(ip), String(sessionId)]
+        );
+      } else {
+        await exec(
+          `UPDATE device_sessions SET last_seen_at = ? WHERE session_id = ? AND revoked = 0`,
+          [now, String(sessionId)]
+        );
+      }
+    },
+    async listUserDeviceSessions(userId) {
+      const res = await exec(
+        `SELECT session_id, user_id, device_name, is_tv, ip, location, created_at, last_seen_at
+         FROM device_sessions
+         WHERE user_id = ? AND revoked = 0
+         ORDER BY last_seen_at DESC
+         LIMIT 50`,
+        [Number(userId)]
+      );
+      return res.rows.map((r) => ({
+        sessionId: String(r.session_id),
+        userId: String(r.user_id),
+        deviceName: String(r.device_name || ''),
+        isTv: Boolean(Number(r.is_tv || 0)),
+        ip: String(r.ip || ''),
+        location: String(r.location || ''),
+        createdAt: Number(r.created_at || 0),
+        lastSeenAt: Number(r.last_seen_at || 0)
+      }));
+    },
+    async listAllDeviceSessions() {
+      const res = await exec(
+        `SELECT ds.session_id, ds.user_id, u.username, u.role, u.location_label AS user_location,
+                ds.device_name, ds.is_tv, ds.ip, ds.location, ds.created_at, ds.last_seen_at
+         FROM device_sessions ds
+         LEFT JOIN app_users u ON u.id = ds.user_id
+         WHERE ds.revoked = 0
+         ORDER BY ds.last_seen_at DESC
+         LIMIT 100`
+      );
+      return res.rows.map((r) => ({
+        sessionId: String(r.session_id),
+        userId: String(r.user_id),
+        username: String(r.username || ''),
+        role: String(r.role || 'user'),
+        deviceName: String(r.device_name || ''),
+        isTv: Boolean(Number(r.is_tv || 0)),
+        ip: String(r.ip || ''),
+        location: String(r.location || r.user_location || ''),
+        createdAt: Number(r.created_at || 0),
+        lastSeenAt: Number(r.last_seen_at || 0)
+      }));
+    },
+    async revokeDeviceSession(sessionId, requesterUserId, allowAny = false) {
+      if (allowAny) {
+        await exec(`UPDATE device_sessions SET revoked = 1 WHERE session_id = ?`, [String(sessionId)]);
+      } else {
+        await exec(
+          `UPDATE device_sessions SET revoked = 1 WHERE session_id = ? AND user_id = ?`,
+          [String(sessionId), Number(requesterUserId)]
+        );
+      }
     },
     async getSetting(key) {
       const res = await exec(
@@ -705,6 +827,9 @@ function createFileStore() {
       state.users = state.users.filter((u) => u.id !== String(userId));
       delete state.history[String(userId)];
       if (state.watchlist) delete state.watchlist[String(userId)];
+      if (Array.isArray(state.deviceSessions)) {
+        state.deviceSessions = state.deviceSessions.filter((s) => s.userId !== String(userId));
+      }
       persist();
     },
     async listWatchlist(userId) {
@@ -726,7 +851,7 @@ function createFileStore() {
       state.watchlist[userId] = list.filter((x) => x.movieId !== movieId);
       persist();
     },
-    async createTvCode() {
+    async createTvCode(deviceName = 'Android TV', isTv = true) {
       if (!state.tvCodes) state.tvCodes = {};
       const now = Date.now();
       for (const [k, v] of Object.entries(state.tvCodes)) {
@@ -734,7 +859,13 @@ function createFileStore() {
       }
       const code = String(crypto.randomInt(100000, 1000000));
       const expiresAt = now + 10 * 60 * 1000;
-      state.tvCodes[code] = { userId: null, status: 'pending', expiresAt };
+      state.tvCodes[code] = {
+        userId: null,
+        status: 'pending',
+        deviceName: String(deviceName || 'Android TV'),
+        isTv: Boolean(isTv),
+        expiresAt
+      };
       persist();
       return { code, expiresAt };
     },
@@ -762,9 +893,11 @@ function createFileStore() {
       }
       if (rec.status === 'authorized' && rec.userId) {
         const uid = String(rec.userId);
+        const deviceName = String(rec.deviceName || 'Android TV');
+        const isTv = Boolean(rec.isTv ?? true);
         delete state.tvCodes[code];
         persist();
-        return { status: 'authorized', userId: uid };
+        return { status: 'authorized', userId: uid, deviceName, isTv };
       }
       return { status: 'pending', expiresAt: rec.expiresAt };
     },
@@ -793,6 +926,70 @@ function createFileStore() {
       const list = Array.isArray(state.history[userId]) ? state.history[userId] : [];
       state.history[userId] = list.filter((x) => x.movieId !== movieId);
       persist();
+    },
+    async clearHistory(userId) {
+      state.history[userId] = [];
+      persist();
+    },
+    async createDeviceSession(userId, deviceName, isTv, ip = '', location = '') {
+      if (!Array.isArray(state.deviceSessions)) state.deviceSessions = [];
+      const sid = crypto.randomBytes(12).toString('hex');
+      const now = Date.now();
+      state.deviceSessions.push({
+        sessionId: sid,
+        userId: String(userId),
+        deviceName: String(deviceName || (isTv ? 'Android TV' : 'Mobil')),
+        isTv: Boolean(isTv),
+        ip: String(ip || ''),
+        location: String(location || ''),
+        createdAt: now,
+        lastSeenAt: now,
+        revoked: false
+      });
+      persist();
+      return sid;
+    },
+    async isDeviceSessionActive(sessionId) {
+      if (!sessionId) return true;
+      const rec = (state.deviceSessions || []).find((s) => s.sessionId === String(sessionId));
+      return Boolean(rec && !rec.revoked);
+    },
+    async touchDeviceSession(sessionId, ip = '') {
+      if (!sessionId || !Array.isArray(state.deviceSessions)) return;
+      const rec = state.deviceSessions.find((s) => s.sessionId === String(sessionId));
+      if (!rec || rec.revoked) return;
+      rec.lastSeenAt = Date.now();
+      if (ip) rec.ip = String(ip);
+      persist();
+    },
+    async listUserDeviceSessions(userId) {
+      return (state.deviceSessions || [])
+        .filter((s) => s.userId === String(userId) && !s.revoked)
+        .sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0));
+    },
+    async listAllDeviceSessions() {
+      const userMap = new Map(state.users.map((u) => [String(u.id), u]));
+      return (state.deviceSessions || [])
+        .filter((s) => !s.revoked)
+        .sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0))
+        .map((s) => {
+          const u = userMap.get(String(s.userId));
+          return {
+            ...s,
+            username: u?.username || '',
+            role: u?.role || 'user',
+            location: s.location || u?.location || ''
+          };
+        });
+    },
+    async revokeDeviceSession(sessionId, requesterUserId, allowAny = false) {
+      if (!Array.isArray(state.deviceSessions)) return;
+      const rec = state.deviceSessions.find((s) => s.sessionId === String(sessionId));
+      if (!rec) return;
+      if (allowAny || rec.userId === String(requesterUserId)) {
+        rec.revoked = true;
+        persist();
+      }
     },
     async getSetting(key) {
       return state.settings?.[key] || null;
@@ -1025,15 +1222,27 @@ function getBearerUser(req) {
 async function getValidUser(req, store) {
   const tokenUser = getBearerUser(req);
   if (!tokenUser) return null;
-  return await store.findUserById(tokenUser.id);
+  if (tokenUser.sid) {
+    const active = await store.isDeviceSessionActive(tokenUser.sid);
+    if (!active) return null;
+    store.touchDeviceSession(tokenUser.sid, extractClientIp(req)).catch(() => {});
+  }
+  const dbUser = await store.findUserById(tokenUser.id);
+  if (!dbUser) return null;
+  return { ...dbUser, sid: tokenUser.sid || '' };
 }
 
 async function requireOwner(req, store) {
   const tokenUser = getBearerUser(req);
   if (!tokenUser || tokenUser.role !== 'owner') return null;
+  if (tokenUser.sid) {
+    const active = await store.isDeviceSessionActive(tokenUser.sid);
+    if (!active) return null;
+    store.touchDeviceSession(tokenUser.sid, extractClientIp(req)).catch(() => {});
+  }
   const dbUser = await store.findUserById(tokenUser.id);
   if (!dbUser || dbUser.role !== 'owner') return null;
-  return dbUser;
+  return { ...dbUser, sid: tokenUser.sid || '' };
 }
 
 async function resolveServiceLinkConfig(store) {
@@ -1208,6 +1417,8 @@ async function start() {
         const body = await readJsonBody(req);
         const username = String(body.username || '').trim();
         const password = String(body.password || '');
+        const deviceName = String(body.deviceName || '').trim().slice(0, 80);
+        const isTv = Boolean(body.isTv);
 
         if (!/^[a-zA-Z0-9_.\-áéíóöőúüűÁÉÍÓÖŐÚÜŰ ]{3,32}$/.test(username)) {
           sendJson(res, 400, { error: 'A felhasználónév 3–32 karakter legyen.' });
@@ -1229,7 +1440,9 @@ async function start() {
           return;
         }
         await trackUserActivity(req, store, user.id, '', '', true);
-        sendJson(res, 201, { token: signToken(user), user });
+        const fresh = await store.findUserById(user.id);
+        const sid = await store.createDeviceSession(user.id, deviceName || (isTv ? 'Android TV' : 'Mobil'), isTv, extractClientIp(req), fresh?.location || '');
+        sendJson(res, 201, { token: signToken(user, sid), user });
         return;
       }
 
@@ -1237,6 +1450,8 @@ async function start() {
         const body = await readJsonBody(req);
         const username = String(body.username || '').trim();
         const password = String(body.password || '');
+        const deviceName = String(body.deviceName || '').trim().slice(0, 80);
+        const isTv = Boolean(body.isTv);
 
         const found = await store.findUserByUsername(username);
         if (!found || !verifyPassword(password, found.passwordHash)) {
@@ -1245,7 +1460,9 @@ async function start() {
         }
         const user = { id: found.id, username: found.username, role: found.role || 'user' };
         await trackUserActivity(req, store, found.id, found.lastIp || '', found.location || '', true);
-        sendJson(res, 200, { token: signToken(user), user });
+        const fresh = await store.findUserById(found.id);
+        const sid = await store.createDeviceSession(found.id, deviceName || (isTv ? 'Android TV' : 'Mobil'), isTv, extractClientIp(req), fresh?.location || found.location || '');
+        sendJson(res, 200, { token: signToken(user, sid), user });
         return;
       }
 
@@ -1255,6 +1472,14 @@ async function start() {
           sendJson(res, 401, { error: 'Bejelentkezés szükséges.' });
           return;
         }
+        if (tokenUser.sid) {
+          const active = await store.isDeviceSessionActive(tokenUser.sid);
+          if (!active) {
+            sendJson(res, 401, { error: 'Ez az eszköz ki lett léptetve.' });
+            return;
+          }
+          store.touchDeviceSession(tokenUser.sid, extractClientIp(req)).catch(() => {});
+        }
         const dbUser = await store.findUserById(tokenUser.id);
         if (!dbUser) {
           sendJson(res, 401, { error: 'A fiók nem található.' });
@@ -1262,13 +1487,17 @@ async function start() {
         }
         trackUserActivity(req, store, dbUser.id, dbUser.lastIp || '', dbUser.location || '', false).catch(() => {});
         sendJson(res, 200, {
-          user: { id: dbUser.id, username: dbUser.username, role: dbUser.role || 'user' }
+          user: { id: dbUser.id, username: dbUser.username, role: dbUser.role || 'user' },
+          sessionId: tokenUser.sid || ''
         });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/auth/tv-code') {
-        const created = await store.createTvCode();
+        const body = await readJsonBody(req);
+        const deviceName = String(body.deviceName || 'Android TV').trim().slice(0, 80);
+        const isTv = body.isTv !== undefined ? Boolean(body.isTv) : true;
+        const created = await store.createTvCode(deviceName, isTv);
         sendJson(res, 201, created);
         return;
       }
@@ -1317,7 +1546,14 @@ async function start() {
           }
           const user = { id: dbUser.id, username: dbUser.username, role: dbUser.role || 'user' };
           await trackUserActivity(req, store, user.id, dbUser.lastIp || '', dbUser.location || '', false);
-          sendJson(res, 200, { status: 'authorized', token: signToken(user), user });
+          const sid = await store.createDeviceSession(
+            user.id,
+            polled.deviceName || 'Android TV',
+            polled.isTv !== undefined ? Boolean(polled.isTv) : true,
+            extractClientIp(req),
+            dbUser.location || ''
+          );
+          sendJson(res, 200, { status: 'authorized', token: signToken(user, sid), user, sessionId: sid });
           return;
         }
         sendJson(res, 200, { status: 'pending', expiresAt: polled.expiresAt });
@@ -1421,6 +1657,17 @@ async function start() {
         return;
       }
 
+      if (req.method === 'DELETE' && pathname === '/api/history') {
+        const user = await getValidUser(req, store);
+        if (!user) {
+          sendJson(res, 401, { error: 'Bejelentkezés szükséges.' });
+          return;
+        }
+        await store.clearHistory(user.id);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
       if (req.method === 'DELETE' && pathname.startsWith('/api/history/')) {
         const user = await getValidUser(req, store);
         if (!user) {
@@ -1432,6 +1679,36 @@ async function start() {
           await store.deleteHistory(user.id, movieId);
         }
         sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/devices') {
+        const user = await getValidUser(req, store);
+        if (!user) {
+          sendJson(res, 401, { error: 'Bejelentkezés szükséges.' });
+          return;
+        }
+        const devices = (await store.listUserDeviceSessions(user.id)).map((d) => ({
+          ...d,
+          username: user.username,
+          role: user.role,
+          isCurrent: Boolean(user.sid && d.sessionId === user.sid)
+        }));
+        sendJson(res, 200, { devices, currentSessionId: user.sid || '' });
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith('/api/devices/')) {
+        const user = await getValidUser(req, store);
+        if (!user) {
+          sendJson(res, 401, { error: 'Bejelentkezés szükséges.' });
+          return;
+        }
+        const sid = decodeURIComponent(pathname.slice('/api/devices/'.length)).trim();
+        if (sid) {
+          await store.revokeDeviceSession(sid, user.id, false);
+        }
+        sendJson(res, 200, { ok: true, revokedSessionId: sid });
         return;
       }
 
@@ -1451,6 +1728,34 @@ async function start() {
           headerConfigured: Boolean(cfg.headerName && cfg.headerValue),
           updatedAt: cfg.updatedAt
         });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/owner/devices') {
+        const owner = await requireOwner(req, store);
+        if (!owner) {
+          sendJson(res, 403, { error: 'Csak az owner fiók férhet hozzá.' });
+          return;
+        }
+        const devices = (await store.listAllDeviceSessions()).map((d) => ({
+          ...d,
+          isCurrent: Boolean(owner.sid && d.sessionId === owner.sid)
+        }));
+        sendJson(res, 200, { devices });
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith('/api/owner/devices/')) {
+        const owner = await requireOwner(req, store);
+        if (!owner) {
+          sendJson(res, 403, { error: 'Csak az owner fiók férhet hozzá.' });
+          return;
+        }
+        const sid = decodeURIComponent(pathname.slice('/api/owner/devices/'.length)).trim();
+        if (sid) {
+          await store.revokeDeviceSession(sid, owner.id, true);
+        }
+        sendJson(res, 200, { ok: true, revokedSessionId: sid });
         return;
       }
 
